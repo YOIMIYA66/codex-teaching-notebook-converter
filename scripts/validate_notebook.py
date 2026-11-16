@@ -105,7 +105,7 @@ def image_references(text: str) -> list[str]:
 def load_json(path: Path, label: str, errors: list[str]) -> dict[str, Any] | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         errors.append(f"{label} could not be read: {exc}")
         return None
     if not isinstance(value, dict):
@@ -1014,25 +1014,232 @@ def validate(
     }
 
 
+def validate_lightweight(notebook_path: Path, source_path: Path) -> dict[str, Any]:
+    """Check an unchanged code path and image references without delivery artifacts."""
+    errors: list[str] = []
+    source = load_json(source_path, "Source notebook", errors)
+    teaching = load_json(notebook_path, "Teaching notebook", errors)
+
+    def notebook_cells(document: dict[str, Any] | None, label: str) -> list[dict[str, Any]] | None:
+        if document is None:
+            return None
+        metadata = document.get("metadata", {})
+        if not isinstance(metadata, dict) or any(
+            not isinstance(metadata.get(key, {}), dict) for key in ("language_info", "kernelspec")
+        ):
+            errors.append(f"{label} has invalid language metadata.")
+            return None
+        cells = document.get("cells")
+        if not isinstance(cells, list):
+            errors.append(f"{label} must contain a cells array.")
+            return None
+        result = []
+        for index, cell in enumerate(cells):
+            if not isinstance(cell, dict) or cell.get("cell_type") not in {"code", "markdown", "raw"}:
+                errors.append(f"{label} cell {index} has an invalid type.")
+                return None
+            text = cell.get("source")
+            if not isinstance(text, str) and not (
+                isinstance(text, list) and all(isinstance(line, str) for line in text)
+            ):
+                errors.append(f"{label} cell {index} has an invalid source.")
+                return None
+            result.append(cell)
+        return result
+
+    source_cells = notebook_cells(source, "Source notebook")
+    teaching_cells = notebook_cells(teaching, "Teaching notebook")
+    source_code_cells = (
+        [cell for cell in source_cells if cell.get("cell_type") == "code"]
+        if source_cells is not None
+        else None
+    )
+    teaching_code_cells = (
+        [cell for cell in teaching_cells if cell.get("cell_type") == "code"]
+        if teaching_cells is not None
+        else None
+    )
+    original_code = (
+        [source_text(cell) for cell in source_code_cells]
+        if source_code_cells is not None
+        else None
+    )
+    teaching_code = (
+        [source_text(cell) for cell in teaching_code_cells]
+        if teaching_code_cells is not None
+        else None
+    )
+    report = (
+        {"errors": errors, "warnings": [], "checks": {}, "skipped": ["notebook execution"]}
+        if errors else validate(notebook_path, None, None)
+    )
+    errors = report["errors"]
+
+    missing = object()
+
+    def execution_metadata(document: dict[str, Any] | None) -> Any:
+        if document is None or not isinstance(document.get("metadata", {}), dict):
+            return None
+        metadata = document.get("metadata", {})
+        return {key: metadata.get(key, missing) for key in ("kernelspec", "language_info")}
+
+    source_execution_metadata = execution_metadata(source)
+    execution_metadata_preserved = (
+        source_execution_metadata is not None
+        and source_execution_metadata == execution_metadata(teaching)
+    )
+    if not execution_metadata_preserved:
+        errors.append("Notebook kernelspec and language_info must be preserved in the teaching notebook.")
+    report["checks"]["execution_metadata_preserved"] = execution_metadata_preserved
+
+    def field_value(cell: dict[str, Any], field: str) -> Any:
+        if field not in cell:
+            return missing
+        return source_text(cell) if field == "source" else cell[field]
+
+    code_structure_differences: list[str] = []
+    if source_code_cells is None or teaching_code_cells is None:
+        code_structure_preserved = False
+    elif len(source_code_cells) != len(teaching_code_cells):
+        code_structure_differences.append(
+            f"code-cell count {len(source_code_cells)} != {len(teaching_code_cells)}"
+        )
+        code_structure_preserved = False
+    else:
+        for index, (source_cell, teaching_cell) in enumerate(
+            zip(source_code_cells, teaching_code_cells)
+        ):
+            changed_fields = [
+                field
+                for field in sorted(set(source_cell) | set(teaching_cell))
+                if field_value(source_cell, field) != field_value(teaching_cell, field)
+            ]
+            if changed_fields:
+                code_structure_differences.append(
+                    f"cell {index}: {', '.join(changed_fields)}"
+                )
+        code_structure_preserved = not code_structure_differences
+
+    if not code_structure_preserved:
+        detail = "; ".join(code_structure_differences)
+        suffix = f" ({detail})" if detail else ""
+        errors.append(
+            "Code-cell count/order/source/IDs/metadata/outputs/attachments/"
+            "execution_count must "
+            f"match the source notebook exactly{suffix}."
+        )
+
+    def attachment_subset(
+        source_attachments: Any, teaching_attachments: Any
+    ) -> bool:
+        if not isinstance(source_attachments, dict) or not isinstance(teaching_attachments, dict):
+            return source_attachments == teaching_attachments
+        return all(
+            name in teaching_attachments and teaching_attachments[name] == value
+            for name, value in source_attachments.items()
+        )
+
+    attachment_differences: list[str] = []
+    if source_cells is not None and teaching_cells is not None:
+        teaching_by_id = {
+            str(cell["id"]): index
+            for index, cell in enumerate(teaching_cells)
+            if cell.get("id")
+        }
+        used_teaching_indexes: set[int] = set()
+        for source_index, source_cell in enumerate(source_cells):
+            source_attachments = source_cell.get("attachments")
+            if not source_attachments:
+                continue
+            teaching_index: int | None = None
+            if source_cell.get("id"):
+                teaching_index = teaching_by_id.get(str(source_cell["id"]))
+            else:
+                for candidate_index, candidate in enumerate(teaching_cells):
+                    if candidate_index in used_teaching_indexes:
+                        continue
+                    if (
+                        candidate.get("cell_type") == source_cell.get("cell_type")
+                        and source_text(candidate) == source_text(source_cell)
+                    ):
+                        teaching_index = candidate_index
+                        break
+            if teaching_index is None:
+                attachment_differences.append(f"source cell {source_index} is missing")
+                continue
+            used_teaching_indexes.add(teaching_index)
+            teaching_attachments = teaching_cells[teaching_index].get("attachments", {})
+            if not attachment_subset(source_attachments, teaching_attachments):
+                attachment_differences.append(f"source cell {source_index} changed")
+
+    attachments_preserved = not attachment_differences
+    if not attachments_preserved:
+        errors.append(
+            "Attachments on source cells must be preserved in the teaching notebook "
+            f"({', '.join(attachment_differences)})."
+        )
+
+    widgets_missing = object()
+
+    def notebook_widgets(document: dict[str, Any] | None) -> Any:
+        if document is None:
+            return widgets_missing
+        metadata = document.get("metadata", {})
+        if not isinstance(metadata, dict) or "widgets" not in metadata:
+            return widgets_missing
+        return metadata["widgets"]
+
+    source_widgets = notebook_widgets(source)
+    teaching_widgets = notebook_widgets(teaching)
+    widgets_preserved = source_widgets is widgets_missing or source_widgets == teaching_widgets
+    if not widgets_preserved:
+        errors.append("Notebook widget metadata must be preserved in the teaching notebook.")
+
+    report["checks"]["code_cell_count_source"] = len(source_code_cells or [])
+    report["checks"]["code_cell_count_teaching"] = len(teaching_code_cells or [])
+    report["checks"]["code_sources_preserved"] = (
+        original_code is not None and teaching_code is not None and original_code == teaching_code
+    )
+    report["checks"]["code_structure_preserved"] = code_structure_preserved
+    report["checks"]["attachments_preserved"] = attachments_preserved
+    report["checks"]["widgets_preserved"] = widgets_preserved
+    report["checks"]["code_preserved"] = (
+        report["checks"]["code_sources_preserved"] and code_structure_preserved
+    )
+    report["checks"]["validation_mode"] = "lightweight"
+    report["skipped"].extend(["research and delivery-artifact validation", "visual acceptance"])
+    report["remaining_risks"] = [
+        "Static validation does not prove runtime correctness or visual acceptance.",
+        "Remote images and image forms not listed in checks require separate inspection.",
+    ]
+    report["ok"] = not errors
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("notebook", type=Path)
     parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--assets-dir", type=Path, required=True)
-    parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--prompt-pack", type=Path, required=True)
-    parser.add_argument("--research-sources", type=Path, required=True)
+    parser.add_argument("--lightweight", action="store_true", help="Check code preservation and image references without research/delivery artifacts.")
+    parser.add_argument("--assets-dir", type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--prompt-pack", type=Path)
+    parser.add_argument("--research-sources", type=Path)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
 
-    report = validate(
-        args.notebook.resolve(),
-        args.source.resolve(),
-        args.assets_dir.resolve(),
-        args.manifest.resolve(),
-        args.prompt_pack.resolve(),
-        args.research_sources.resolve(),
-    )
+    artifact_args = (args.assets_dir, args.manifest, args.prompt_pack, args.research_sources)
+    if args.lightweight:
+        if any(value is not None for value in artifact_args):
+            parser.error("--lightweight cannot be combined with delivery-artifact arguments")
+        report = validate_lightweight(args.notebook.resolve(), args.source.resolve())
+    else:
+        if any(value is None for value in artifact_args):
+            parser.error("full validation requires --assets-dir, --manifest, --prompt-pack and --research-sources; use --lightweight for static-only checks")
+        report = validate(
+            args.notebook.resolve(), args.source.resolve(),
+            *(value.resolve() for value in artifact_args),
+        )
     rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

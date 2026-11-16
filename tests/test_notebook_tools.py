@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import tempfile
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -49,6 +51,176 @@ def markdown(source, cell_id="m1", attachments=None):
 
 
 class NotebookToolTests(unittest.TestCase):
+    def run_lightweight(self, teaching, source, *extra):
+        return subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/validate_notebook.py"),
+             str(teaching), "--source", str(source), "--lightweight", *extra],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+
+    def test_lightweight_cli_without_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.write_notebook(root, "source.ipynb", [code("x = 1")])
+            teaching = self.write_notebook(root, "teaching.ipynb", [markdown("Explanation"), code("x = 1")])
+            result = self.run_lightweight(teaching, source)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["checks"]["code_preserved"])
+            self.assertIn("notebook execution", report["skipped"])
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["source.ipynb", "teaching.ipynb"])
+
+    def test_lightweight_rejects_code_change_reorder_and_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            a, b = code("x = 1", "a"), code("y = 2", "b")
+            source = self.write_notebook(root, "source.ipynb", [a, b])
+            for cells in ([a], [b, a], [code("x = 3", "a"), b], [a, b, code("z = 4", "c")]):
+                with self.subTest(cells=cells):
+                    teaching = self.write_notebook(root, "teaching.ipynb", cells)
+                    result = self.run_lightweight(teaching, source)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(json.loads(result.stdout)["checks"]["code_preserved"])
+
+    def test_lightweight_rejects_code_cell_structure_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_cell = code(
+                "x = 1",
+                "c1",
+                outputs=[{"output_type": "stream", "name": "stdout", "text": "1"}],
+                metadata={"tags": ["preserve-me"]},
+            )
+            source_cell["execution_count"] = 1
+            source = self.write_notebook(root, "source.ipynb", [source_cell])
+            mutations = {
+                "id": lambda cell: cell.__setitem__("id", "changed"),
+                "metadata": lambda cell: cell.__setitem__("metadata", {"tags": ["changed"]}),
+                "outputs": lambda cell: cell.__setitem__("outputs", []),
+                "execution_count": lambda cell: cell.__setitem__("execution_count", 2),
+                "attachments": lambda cell: cell.__setitem__("attachments", {"chart.png": {"image/png": "fixture"}}),
+            }
+            for name, mutate in mutations.items():
+                with self.subTest(name=name):
+                    teaching_cell = json.loads(json.dumps(source_cell))
+                    mutate(teaching_cell)
+                    teaching = self.write_notebook(root, "teaching.ipynb", [teaching_cell])
+                    result = self.run_lightweight(teaching, source)
+                    self.assertNotEqual(result.returncode, 0)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["checks"]["code_preserved"])
+                    self.assertFalse(report["checks"]["code_structure_preserved"])
+
+    def test_lightweight_preserves_original_attachments_and_widgets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attachment = {"chart.png": {"image/png": "fixture"}}
+            source_data = notebook(
+                [
+                    markdown("![chart](attachment:chart.png)", attachments=attachment),
+                    code("x = 1"),
+                ]
+            )
+            source_data["metadata"]["widgets"] = {
+                "application/vnd.jupyter.widget-state+json": {"state": {}}
+            }
+            source = root / "source.ipynb"
+            source.write_text(json.dumps(source_data), encoding="utf-8")
+
+            teaching_data = json.loads(json.dumps(source_data))
+            teaching_data["cells"].append(markdown("Explanation", cell_id="m2"))
+            teaching = root / "teaching.ipynb"
+            teaching.write_text(json.dumps(teaching_data), encoding="utf-8")
+            result = self.run_lightweight(teaching, source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["checks"]["attachments_preserved"])
+            self.assertTrue(report["checks"]["widgets_preserved"])
+
+            teaching_data["cells"][0]["attachments"] = {}
+            teaching.write_text(json.dumps(teaching_data), encoding="utf-8")
+            result = self.run_lightweight(teaching, source)
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["checks"]["attachments_preserved"])
+            self.assertTrue(any("Attachments on source cells" in error for error in report["errors"]))
+
+            teaching_data["cells"][0]["attachments"] = attachment
+            teaching_data["metadata"]["widgets"] = {"changed": True}
+            teaching.write_text(json.dumps(teaching_data), encoding="utf-8")
+            result = self.run_lightweight(teaching, source)
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["checks"]["widgets_preserved"])
+            self.assertTrue(any("widget metadata" in error for error in report["errors"]))
+
+    def test_lightweight_preserves_execution_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.ipynb"
+            teaching = root / "teaching.ipynb"
+            for language in ("python", "julia"):
+                original = notebook([code("x = 1")], language=language)
+                for field in ("kernelspec", "language_info"):
+                    for mutation in ("unchanged", "changed", "removed", "added", "both_missing"):
+                        with self.subTest(language=language, field=field, mutation=mutation):
+                            source_data = json.loads(json.dumps(original))
+                            teaching_data = json.loads(json.dumps(original))
+                            teaching_data["cells"].append(markdown("Explanation"))
+                            if mutation == "changed":
+                                teaching_data["metadata"][field]["name"] = "different"
+                            elif mutation == "removed":
+                                del teaching_data["metadata"][field]
+                            elif mutation == "added":
+                                del source_data["metadata"][field]
+                            elif mutation == "both_missing":
+                                del source_data["metadata"][field]
+                                del teaching_data["metadata"][field]
+                            source.write_text(json.dumps(source_data), encoding="utf-8")
+                            teaching.write_text(json.dumps(teaching_data), encoding="utf-8")
+                            result = self.run_lightweight(teaching, source)
+                            expected = mutation in ("unchanged", "both_missing")
+                            self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+                            self.assertEqual(json.loads(result.stdout)["checks"]["execution_metadata_preserved"], expected)
+
+    def test_lightweight_checks_local_images_and_attachments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.write_notebook(root, "source.ipynb", [code("x = 1")])
+            text = '![diagram](plot%20one.png) <img src="attachment:chart.png">'
+            teaching = self.write_notebook(root, "teaching.ipynb", [code("x = 1"), markdown(text)])
+            result = self.run_lightweight(teaching, source)
+            errors = json.loads(result.stdout)["errors"]
+            self.assertTrue(any("Missing local image" in error for error in errors))
+            self.assertTrue(any("Missing notebook attachment" in error for error in errors))
+            (root / "plot one.png").write_bytes(b"fixture")
+            self.write_notebook(root, "teaching.ipynb", [code("x = 1"), markdown(text, attachments={"chart.png": {"image/png": "fixture"}})])
+            result = self.run_lightweight(teaching, source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_lightweight_does_not_execute_notebook_and_rejects_artifact_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells = [code("raise RuntimeError('must not execute')")]
+            source = self.write_notebook(root, "source.ipynb", cells)
+            teaching = self.write_notebook(root, "teaching.ipynb", cells)
+            self.assertEqual(self.run_lightweight(teaching, source).returncode, 0)
+            self.assertNotEqual(self.run_lightweight(teaching, source, "--manifest", "unused.json").returncode, 0)
+            result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/validate_notebook.py"), str(teaching), "--source", str(source)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_lightweight_reports_malformed_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.write_notebook(root, "source.ipynb", [code("x = 1")])
+            teaching = root / "teaching.ipynb"
+            for invalid in ("not JSON", json.dumps(notebook([code([1])])), '{"cells": [], "metadata": []}'):
+                with self.subTest(invalid=invalid):
+                    teaching.write_text(invalid, encoding="utf-8")
+                    result = self.run_lightweight(teaching, source)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertFalse(json.loads(result.stdout)["ok"])
+
     def write_notebook(self, directory: Path, name: str, cells, language="python") -> Path:
         path = directory / name
         path.write_text(json.dumps(notebook(cells, language)), encoding="utf-8")
